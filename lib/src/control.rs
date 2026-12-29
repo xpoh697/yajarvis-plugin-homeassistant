@@ -896,10 +896,18 @@ impl Client {
         let q_stems = stems(query);
         let st = self.ws.state.read().unwrap();
 
+        let domain_rank = |d: &str| -> u8 {
+            match d {
+                "sensor" | "climate" | "light" | "cover" | "vacuum" | "switch" | "media_player" => 0,
+                "binary_sensor" | "weather" | "fan" | "humidifier" | "lock" | "person" => 1,
+                "automation" | "script" | "scene" | "update" => 3,
+                _ => 2,
+            }
+        };
+
         let run_search = |extended: bool| -> Vec<String> {
-            let mut hits: Vec<String> = Vec::new();
-            // Слова запроса разошлись по имени, комнате и виду датчика: «зал температура» (#5).
-            let mut spread: Vec<String> = Vec::new();
+            // (is_spread, domain_rank, line) so sensors/live devices always beat automations in top-25.
+            let mut found: Vec<(bool, u8, String)> = Vec::new();
             for e in &entities {
                 let excluded = if extended {
                     self.is_entity_excluded_strict(&e.entity_id)
@@ -963,23 +971,19 @@ impl Client {
                 } else {
                     format!(" (устройство «{device}»)")
                 };
-                let list = if exact { &mut hits } else { &mut spread };
-                if list.len() >= 25 {
-                    continue;
-                }
-                list.push(format!(
-                    "{} «{}»{device_tag}{area_tag}: {}",
-                    e.entity_id,
-                    e.name(),
-                    e.state_description()
+                found.push((
+                    !exact,
+                    domain_rank(e.domain()),
+                    format!(
+                        "{} «{}»{device_tag}{area_tag}: {}",
+                        e.entity_id,
+                        e.name(),
+                        e.state_description()
+                    ),
                 ));
-                if hits.len() >= 25 {
-                    break;
-                }
             }
-            hits.extend(spread);
-            hits.truncate(25);
-            hits
+            found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            found.into_iter().take(25).map(|(_, _, line)| line).collect()
         };
 
         let mut hits = run_search(false);
