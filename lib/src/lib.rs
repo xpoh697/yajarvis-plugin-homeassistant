@@ -1468,12 +1468,11 @@ impl Client {
         self.ws.state.read().unwrap().resolve_area_id(query)
     }
 
-    pub(crate) fn is_entity_excluded(&self, entity_id: &str) -> bool {
+    /// Exclusion check ignoring `[include]` whitelist — used for read-only extended search fallback
+    /// when a targeted query finds nothing inside the compact filtered subset.
+    pub(crate) fn is_entity_excluded_strict(&self, entity_id: &str) -> bool {
         let domain = entity_id.split('.').next().unwrap_or("");
         let fcfg = Self::load_filter_config();
-        if !fcfg.includes.is_empty() && !fcfg.includes.iter().any(|pat| Self::glob_match(pat, entity_id)) {
-            return true;
-        }
         if self.cfg.exclude_domains.iter().any(|d| d == domain || Self::glob_match(d, domain))
             || self.cfg.exclude_entities.iter().any(|pat| pat == entity_id || Self::glob_match(pat, entity_id))
             || fcfg.excludes.iter().any(|pat| Self::glob_match(pat, entity_id))
@@ -1485,6 +1484,14 @@ impl Client {
             return true;
         }
         st.is_hidden_or_disabled(entity_id)
+    }
+
+    pub(crate) fn is_entity_excluded(&self, entity_id: &str) -> bool {
+        let fcfg = Self::load_filter_config();
+        if !fcfg.includes.is_empty() && !fcfg.includes.iter().any(|pat| Self::glob_match(pat, entity_id)) {
+            return true;
+        }
+        self.is_entity_excluded_strict(entity_id)
     }
 
     pub(crate) fn is_excluded(&self, e: &Entity) -> bool {

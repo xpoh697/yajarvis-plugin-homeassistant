@@ -141,9 +141,15 @@ fn normalize_vacuum_start(args: &mut Value) -> Result<(), String> {
 
 impl Client {
     pub(crate) async fn control(&self, args: Value) -> String {
+        let action = args["action"].as_str().unwrap_or("").trim();
+        let read_only = matches!(action, "status" | "get_state" | "history");
         if let Some(id) = args["entity_id"].as_str().map(str::trim)
             && valid_entity(id)
-            && self.is_entity_excluded(id)
+            && (if read_only {
+                self.is_entity_excluded_strict(id)
+            } else {
+                self.is_entity_excluded(id)
+            })
         {
             return format!("Сущность {id} исключена из доступа.");
         }
@@ -890,85 +896,105 @@ impl Client {
         let q_stems = stems(query);
         let st = self.ws.state.read().unwrap();
 
-        let mut hits: Vec<String> = Vec::new();
-        // Слова запроса разошлись по имени, комнате и виду датчика: «зал температура» (#5).
-        let mut spread: Vec<String> = Vec::new();
-        for e in &entities {
-            if self.is_excluded(e) {
-                continue;
-            }
-            let mut exact = true;
-            if !domain_filter.is_empty() && e.domain() != domain_filter {
-                continue;
-            }
-            let area = self.area_of(&st, &e.entity_id);
-            if !area_filter.is_empty() {
-                let area_hit = area.is_some_and(|ar| {
-                    target_area_id.as_deref() == Some(ar.area_id.as_str())
-                        || norm(&ar.name).contains(&norm(area_filter))
-                });
-                if !area_hit {
+        let run_search = |extended: bool| -> Vec<String> {
+            let mut hits: Vec<String> = Vec::new();
+            // Слова запроса разошлись по имени, комнате и виду датчика: «зал температура» (#5).
+            let mut spread: Vec<String> = Vec::new();
+            for e in &entities {
+                let excluded = if extended {
+                    self.is_entity_excluded_strict(&e.entity_id)
+                } else {
+                    self.is_excluded(e)
+                };
+                if excluded {
                     continue;
                 }
-            }
-            if !q_norm.is_empty() {
-                let area_name = area.map(|ar| ar.name.as_str()).unwrap_or("");
-                let alias_hit = self.cfg.aliases.iter().any(|al| {
-                    al.entity_id == e.entity_id
-                        && (norm(&al.name).contains(&q_norm)
-                            || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&al.name))))
-                });
-                // «Поворот вправо» сам по себе безымянный: ищем и по устройству, которому он принадлежит.
-                let device = st.device_name(&e.entity_id);
-                let device_hit = !device.is_empty()
-                    && (norm(device).contains(&q_norm)
-                        || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&format!("{device} {}", e.name())))));
-                let text_hit = device_hit
-                    || e.entity_id.to_lowercase().contains(&query.to_lowercase())
-                    || norm(&e.entity_id).contains(&q_norm)
-                    || norm(e.name()).contains(&q_norm)
-                    || norm(area_name).contains(&q_norm)
-                    || (!q_stems.is_empty()
-                        && (subset_stems(&q_stems, &stems(e.name()))
-                            || (!area_name.is_empty()
-                                && subset_stems(&q_stems, &stems(area_name)))));
-                if !alias_hit && !text_hit {
-                    let names = self.cfg.aliases.iter().filter(|al| al.entity_id == e.entity_id).map(|al| al.name.as_str());
-                    let rooms = area.iter().flat_map(|ar| ar.aliases.iter().map(String::as_str));
-                    let words: Vec<&str> = names.chain(rooms).chain([area_name, device, e.name(), kind_words(e)]).collect();
-                    if !subset_stems(&q_stems, &stems(&words.join(" "))) {
+                let mut exact = true;
+                if !domain_filter.is_empty() && e.domain() != domain_filter {
+                    continue;
+                }
+                let area = self.area_of(&st, &e.entity_id);
+                if !area_filter.is_empty() {
+                    let area_hit = area.is_some_and(|ar| {
+                        target_area_id.as_deref() == Some(ar.area_id.as_str())
+                            || norm(&ar.name).contains(&norm(area_filter))
+                    });
+                    if !area_hit {
                         continue;
                     }
-                    exact = false;
+                }
+                if !q_norm.is_empty() {
+                    let area_name = area.map(|ar| ar.name.as_str()).unwrap_or("");
+                    let alias_hit = self.cfg.aliases.iter().any(|al| {
+                        al.entity_id == e.entity_id
+                            && (norm(&al.name).contains(&q_norm)
+                                || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&al.name))))
+                    });
+                    // «Поворот вправо» сам по себе безымянный: ищем и по устройству, которому он принадлежит.
+                    let device = st.device_name(&e.entity_id);
+                    let device_hit = !device.is_empty()
+                        && (norm(device).contains(&q_norm)
+                            || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&format!("{device} {}", e.name())))));
+                    let text_hit = device_hit
+                        || e.entity_id.to_lowercase().contains(&query.to_lowercase())
+                        || norm(&e.entity_id).contains(&q_norm)
+                        || norm(e.name()).contains(&q_norm)
+                        || norm(area_name).contains(&q_norm)
+                        || (!q_stems.is_empty()
+                            && (subset_stems(&q_stems, &stems(e.name()))
+                                || (!area_name.is_empty()
+                                    && subset_stems(&q_stems, &stems(area_name)))));
+                    if !alias_hit && !text_hit {
+                        let names = self.cfg.aliases.iter().filter(|al| al.entity_id == e.entity_id).map(|al| al.name.as_str());
+                        let rooms = area.iter().flat_map(|ar| ar.aliases.iter().map(String::as_str));
+                        let words: Vec<&str> = names.chain(rooms).chain([area_name, device, e.name(), kind_words(e)]).collect();
+                        if !subset_stems(&q_stems, &stems(&words.join(" "))) {
+                            continue;
+                        }
+                        exact = false;
+                    }
+                }
+                let area_tag = area
+                    .map(|ar| format!(" [{}]", ar.name))
+                    .unwrap_or_default();
+                let device = st.device_name(&e.entity_id);
+                let device_tag = if device.is_empty() || norm(e.name()).contains(&norm(device)) {
+                    String::new()
+                } else {
+                    format!(" (устройство «{device}»)")
+                };
+                let list = if exact { &mut hits } else { &mut spread };
+                if list.len() >= 25 {
+                    continue;
+                }
+                list.push(format!(
+                    "{} «{}»{device_tag}{area_tag}: {}",
+                    e.entity_id,
+                    e.name(),
+                    e.state_description()
+                ));
+                if hits.len() >= 25 {
+                    break;
                 }
             }
-            let area_tag = area
-                .map(|ar| format!(" [{}]", ar.name))
-                .unwrap_or_default();
-            let device = st.device_name(&e.entity_id);
-            let device_tag = if device.is_empty() || norm(e.name()).contains(&norm(device)) {
-                String::new()
-            } else {
-                format!(" (устройство «{device}»)")
-            };
-            let list = if exact { &mut hits } else { &mut spread };
-            if list.len() >= 25 {
-                continue;
-            }
-            list.push(format!(
-                "{} «{}»{device_tag}{area_tag}: {}",
-                e.entity_id,
-                e.name(),
-                e.state_description()
-            ));
-            if hits.len() >= 25 {
-                break;
-            }
+            hits.extend(spread);
+            hits.truncate(25);
+            hits
+        };
+
+        let mut hits = run_search(false);
+        let mut used_extended = false;
+        if hits.is_empty() && !q_norm.is_empty() {
+            hits = run_search(true);
+            used_extended = !hits.is_empty();
         }
-        hits.extend(spread);
-        hits.truncate(25);
         if hits.is_empty() {
             Ok("Ничего не найдено в Home Assistant.".into())
+        } else if used_extended {
+            Ok(format!(
+                "В кратком списке не найдено — расширенный поиск по дому:\n{}",
+                hits.join("\n")
+            ))
         } else {
             Ok(hits.join("\n"))
         }
