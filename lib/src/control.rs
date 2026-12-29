@@ -893,7 +893,6 @@ impl Client {
         };
         let entities = self.catalog(false).await?;
         let q_norm = norm(query);
-        let q_stems = stems(query);
         let st = self.ws.state.read().unwrap();
 
         let domain_rank = |d: &str| -> u8 {
@@ -905,7 +904,10 @@ impl Client {
             }
         };
 
-        let run_search = |extended: bool| -> Vec<String> {
+        let run_search = |extended: bool, q_str: &str| -> Vec<String> {
+            let qn = norm(q_str);
+            let qs = stems(q_str);
+            let ql = q_str.to_lowercase();
             // (is_spread, domain_rank, line) so sensors/live devices always beat automations in top-25.
             let mut found: Vec<(bool, u8, String)> = Vec::new();
             for e in &entities {
@@ -931,32 +933,32 @@ impl Client {
                         continue;
                     }
                 }
-                if !q_norm.is_empty() {
+                if !qn.is_empty() {
                     let area_name = area.map(|ar| ar.name.as_str()).unwrap_or("");
                     let alias_hit = self.cfg.aliases.iter().any(|al| {
                         al.entity_id == e.entity_id
-                            && (norm(&al.name).contains(&q_norm)
-                                || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&al.name))))
+                            && (norm(&al.name).contains(&qn)
+                                || (!qs.is_empty() && subset_stems(&qs, &stems(&al.name))))
                     });
                     // «Поворот вправо» сам по себе безымянный: ищем и по устройству, которому он принадлежит.
                     let device = st.device_name(&e.entity_id);
                     let device_hit = !device.is_empty()
-                        && (norm(device).contains(&q_norm)
-                            || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&format!("{device} {}", e.name())))));
+                        && (norm(device).contains(&qn)
+                            || (!qs.is_empty() && subset_stems(&qs, &stems(&format!("{device} {}", e.name())))));
                     let text_hit = device_hit
-                        || e.entity_id.to_lowercase().contains(&query.to_lowercase())
-                        || norm(&e.entity_id).contains(&q_norm)
-                        || norm(e.name()).contains(&q_norm)
-                        || norm(area_name).contains(&q_norm)
-                        || (!q_stems.is_empty()
-                            && (subset_stems(&q_stems, &stems(e.name()))
+                        || e.entity_id.to_lowercase().contains(&ql)
+                        || norm(&e.entity_id).contains(&qn)
+                        || norm(e.name()).contains(&qn)
+                        || norm(area_name).contains(&qn)
+                        || (!qs.is_empty()
+                            && (subset_stems(&qs, &stems(e.name()))
                                 || (!area_name.is_empty()
-                                    && subset_stems(&q_stems, &stems(area_name)))));
+                                    && subset_stems(&qs, &stems(area_name)))));
                     if !alias_hit && !text_hit {
                         let names = self.cfg.aliases.iter().filter(|al| al.entity_id == e.entity_id).map(|al| al.name.as_str());
                         let rooms = area.iter().flat_map(|ar| ar.aliases.iter().map(String::as_str));
                         let words: Vec<&str> = names.chain(rooms).chain([area_name, device, e.name(), kind_words(e)]).collect();
-                        if !subset_stems(&q_stems, &stems(&words.join(" "))) {
+                        if !subset_stems(&qs, &stems(&words.join(" "))) {
                             continue;
                         }
                         exact = false;
@@ -986,11 +988,45 @@ impl Client {
             found.into_iter().take(25).map(|(_, _, line)| line).collect()
         };
 
-        let mut hits = run_search(false);
+        let mut hits = run_search(false, query);
         let mut used_extended = false;
         if hits.is_empty() && !q_norm.is_empty() {
-            hits = run_search(true);
+            hits = run_search(true, query);
             used_extended = !hits.is_empty();
+        }
+        // Multi-word OR fallback (e.g. "solar pv inverter") so the model gets results in 1 tool call.
+        // Require at least 2 distinct query words to hit so bogus phrases like "device nonexistent" stay empty.
+        if hits.is_empty() {
+            let parts: Vec<&str> = query
+                .split_whitespace()
+                .filter(|w| w.chars().count() >= 2)
+                .take(4)
+                .collect();
+            if parts.len() > 1 {
+                let mut combined = Vec::new();
+                let mut matched_words = 0usize;
+                for w in parts {
+                    let word_hits = run_search(true, w);
+                    if !word_hits.is_empty() {
+                        matched_words += 1;
+                    }
+                    for line in word_hits {
+                        if !combined.contains(&line) {
+                            combined.push(line);
+                        }
+                        if combined.len() >= 25 {
+                            break;
+                        }
+                    }
+                    if combined.len() >= 25 {
+                        break;
+                    }
+                }
+                if matched_words >= 2 && !combined.is_empty() {
+                    hits = combined;
+                    used_extended = true;
+                }
+            }
         }
         if hits.is_empty() {
             Ok("Ничего не найдено в Home Assistant.".into())
