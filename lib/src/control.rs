@@ -10,6 +10,29 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     format!("{truncated}…")
 }
 
+/// Format a human-friendly status reply, preferring room name + sensor kind over raw technical names.
+fn format_status_reply(e: &Entity, area: Option<&str>) -> String {
+    if e.domain() == "sensor"
+        && let Some(area_name) = area.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let label = match e.attributes["device_class"].as_str().unwrap_or("") {
+            "temperature" => Some("температура"),
+            "humidity" => Some("влажность"),
+            "carbon_dioxide" => Some("CO₂"),
+            "pressure" | "atmospheric_pressure" => Some("давление"),
+            "illuminance" => Some("освещённость"),
+            "power" => Some("мощность"),
+            "energy" => Some("энергия"),
+            "battery" => Some("заряд батареи"),
+            _ => None,
+        };
+        if let Some(kind) = label {
+            return format!("{area_name}: {kind} {}.", e.state_description());
+        }
+    }
+    format!("{}: {}.", e.name(), e.state_description())
+}
+
 /// Как человек называет такую сущность, если в её имени этого нет: «влажность в зале» для датчика «Probe».
 fn kind_words(e: &Entity) -> &'static str {
     match (e.domain(), e.attributes["device_class"].as_str().unwrap_or("")) {
@@ -195,7 +218,8 @@ impl Client {
 
         if action == "status" {
             let e = find(&entity).ok_or("Устройство Home Assistant не найдено.")?;
-            return Ok(format!("{}: {}.", e.name(), e.state_description()));
+            let area = self.area_name_for(&e.entity_id);
+            return Ok(format_status_reply(e, area.as_deref()));
         }
 
         if !valid_entity(&entity) {
@@ -1241,5 +1265,28 @@ impl Client {
             .map(|(idx, res)| format!("{}. {res}", idx + 1))
             .collect();
         Ok(clip_str(&results.join("\n"), 3000))
+    }
+}
+
+#[cfg(test)]
+mod status_reply_tests {
+    use super::{Entity, format_status_reply};
+    use serde_json::json;
+
+    #[test]
+    fn prefers_area_and_sensor_kind() {
+        let e = Entity {
+            entity_id: "sensor.1st_temp_hum_hall_temperature".into(),
+            state: "19.6".into(),
+            attributes: json!({
+                "friendly_name": "1st_temp_hum_hall Температура",
+                "device_class": "temperature",
+                "unit_of_measurement": "°C"
+            }),
+            last_updated: String::new(),
+            last_reported: String::new(),
+        };
+        assert_eq!(format_status_reply(&e, Some("Гостиная")), "Гостиная: температура 19.6 °C.");
+        assert_eq!(format_status_reply(&e, None), "1st_temp_hum_hall Температура: 19.6 °C.");
     }
 }
