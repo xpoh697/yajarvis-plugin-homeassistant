@@ -632,45 +632,95 @@ pub fn write_filter_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse `filter.txt` with optional `[include]` and `[exclude]` sections.
+#[derive(Clone, Debug)]
+pub struct FilterConfig {
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+    pub hide_diag: bool,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            includes: Vec::new(),
+            excludes: Vec::new(),
+            hide_diag: true,
+        }
+    }
+}
+
+/// Parse `filter.txt` with optional `[options]`, `[include]`, and `[exclude]` sections.
 /// Lines before any section header default to `[exclude]` (backward-compatible).
 /// Legacy `!pattern` lines are treated as `[include]`.
-pub fn parse_filter_text(content: &str) -> (Vec<String>, Vec<String>) {
-    let mut includes = Vec::new();
-    let mut excludes = Vec::new();
-    let mut in_include = false;
+pub fn parse_filter_config(content: &str) -> FilterConfig {
+    enum Section { Exclude, Include, Options }
+    let mut cfg = FilterConfig::default();
+    let mut sec = Section::Exclude;
     for line in content.lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
         if l.eq_ignore_ascii_case("[include]") {
-            in_include = true;
+            sec = Section::Include;
             continue;
         }
         if l.eq_ignore_ascii_case("[exclude]") {
-            in_include = false;
+            sec = Section::Exclude;
             continue;
         }
-        if let Some(inc) = l.strip_prefix('!') {
-            let inc = inc.trim();
-            if !inc.is_empty() {
-                includes.push(inc.to_string());
+        if l.eq_ignore_ascii_case("[options]") {
+            sec = Section::Options;
+            continue;
+        }
+        match sec {
+            Section::Options => {
+                if let Some((k, v)) = l.split_once('=') {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim().to_ascii_lowercase();
+                    if k == "hide_diagnostic" || k == "hide_diag" {
+                        cfg.hide_diag = !matches!(v.as_str(), "0" | "false" | "no" | "off");
+                    }
+                }
             }
-        } else if in_include {
-            includes.push(l.to_string());
-        } else {
-            excludes.push(l.to_string());
+            Section::Include => {
+                if let Some(inc) = l.strip_prefix('!') {
+                    let inc = inc.trim();
+                    if !inc.is_empty() {
+                        cfg.includes.push(inc.to_string());
+                    }
+                } else {
+                    cfg.includes.push(l.to_string());
+                }
+            }
+            Section::Exclude => {
+                if let Some(inc) = l.strip_prefix('!') {
+                    let inc = inc.trim();
+                    if !inc.is_empty() {
+                        cfg.includes.push(inc.to_string());
+                    }
+                } else {
+                    cfg.excludes.push(l.to_string());
+                }
+            }
         }
     }
-    (includes, excludes)
+    cfg
 }
 
-pub fn format_filter_text(includes: &str, excludes: &str) -> String {
+pub fn parse_filter_text(content: &str) -> (Vec<String>, Vec<String>) {
+    let cfg = parse_filter_config(content);
+    (cfg.includes, cfg.excludes)
+}
+
+pub fn format_filter_config(includes: &str, excludes: &str, hide_diag: bool) -> String {
     let mut out = String::new();
     out.push_str("# YaJarvis Home Assistant entity filter\n");
-    out.push_str("# 1) [include]: если не пусто — остаются ТОЛЬКО совпавшие сущности\n");
-    out.push_str("# 2) [exclude]: поверх результата убираются совпавшие сущности\n\n");
+    out.push_str("# 1) [options]: hide_diagnostic=true скрывает сущности diagnostic/config (entity_category)\n");
+    out.push_str("# 2) [include]: если не пусто — остаются ТОЛЬКО совпавшие сущности\n");
+    out.push_str("# 3) [exclude]: поверх результата убираются совпавшие сущности\n\n");
+    out.push_str("[options]\n");
+    out.push_str(&format!("hide_diagnostic={}\n\n", if hide_diag { "true" } else { "false" }));
     out.push_str("[include]\n");
     for line in includes.lines() {
         let l = line.trim();
@@ -690,17 +740,46 @@ pub fn format_filter_text(includes: &str, excludes: &str) -> String {
     out
 }
 
+pub fn format_filter_text(includes: &str, excludes: &str) -> String {
+    format_filter_config(includes, excludes, true)
+}
+
 pub fn read_filter_sections() -> (String, String) {
-    let (inc, exc) = parse_filter_text(&read_filter_text());
-    (inc.join("\n"), exc.join("\n"))
+    let cfg = parse_filter_config(&read_filter_text());
+    (cfg.includes.join("\n"), cfg.excludes.join("\n"))
+}
+
+pub fn read_filter_config() -> (String, String, bool) {
+    let cfg = parse_filter_config(&read_filter_text());
+    (cfg.includes.join("\n"), cfg.excludes.join("\n"), cfg.hide_diag)
 }
 
 pub fn write_filter_sections(includes: &str, excludes: &str) -> Result<(), String> {
-    write_filter_text(&format_filter_text(includes, excludes))
+    let (_, _, hide_diag) = read_filter_config();
+    write_filter_text(&format_filter_config(includes, excludes, hide_diag))
+}
+
+pub fn write_filter_config(includes: &str, excludes: &str, hide_diag: bool) -> Result<(), String> {
+    write_filter_text(&format_filter_config(includes, excludes, hide_diag))
+}
+
+pub fn parse_pattern_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
 }
 
 impl HomeAssistant {
     pub fn filter_preview(&self, query: &str, mode: &str) -> Value {
+        self.filter_preview_with(query, mode, None)
+    }
+
+    pub fn filter_preview_with(&self, query: &str, mode: &str, draft: Option<FilterConfig>) -> Value {
+        const MAX_ENTITIES: usize = 400;
+        const MAX_BYTES: usize = 48_000;
+        const BASE_HEADER_LEN: usize = 1050;
         let client = self.current.lock().unwrap().clone();
         let Some(client) = client else {
             return json!({
@@ -708,28 +787,46 @@ impl HomeAssistant {
                 "total": 0,
                 "kept": 0,
                 "hidden": 0,
+                "diag_hidden": 0,
+                "includes": 0,
+                "excludes": 0,
+                "hide_diag": draft.as_ref().map(|d| d.hide_diag).unwrap_or(true),
+                "context_entities": 0,
+                "context_candidates": 0,
+                "context_chars": 0,
+                "context_bytes": 0,
+                "context_tokens": 0,
+                "context_truncated": false,
+                "max_entities": MAX_ENTITIES,
+                "max_bytes": MAX_BYTES,
                 "items": []
             });
         };
         let q = query.trim().to_lowercase();
-        let (file_inc, file_exc) = Client::load_filter_file();
+        let cfg = draft.unwrap_or_else(Client::load_filter_config);
         let st = client.ws.state.read().unwrap();
         let mut total = 0usize;
         let mut kept = 0usize;
         let mut hidden = 0usize;
+        let mut diag_hidden = 0usize;
         let mut items = Vec::new();
+        let mut ctx_by_area: BTreeMap<String, Vec<(&str, &Entity)>> = BTreeMap::new();
         for (entity_id, e) in &st.entities {
             total += 1;
             let domain = entity_id.split('.').next().unwrap_or("");
-            let matched_inc = file_inc.iter().find(|p| Client::glob_match(p, entity_id));
-            let reason = if !file_inc.is_empty() && matched_inc.is_none() {
+            let matched_inc = cfg.includes.iter().find(|p| Client::glob_match(p, entity_id));
+            let is_diag = st.entity_meta.get(entity_id).is_some_and(|m| m.entity_category.is_some());
+            let reason = if !cfg.includes.is_empty() && matched_inc.is_none() {
                 Some("не в include".to_string())
-            } else if let Some(p) = file_exc.iter().find(|p| Client::glob_match(p, entity_id)) {
+            } else if let Some(p) = cfg.excludes.iter().find(|p| Client::glob_match(p, entity_id)) {
                 Some(format!("exclude: {p}"))
             } else if let Some(p) = client.cfg.exclude_entities.iter().find(|p| p == &entity_id || Client::glob_match(p, entity_id)) {
                 Some(format!("exclude_entities: {p}"))
             } else if let Some(p) = client.cfg.exclude_domains.iter().find(|p| p == &domain || Client::glob_match(p, domain)) {
                 Some(format!("exclude_domains: {p}"))
+            } else if cfg.hide_diag && is_diag {
+                diag_hidden += 1;
+                Some("diagnostic/config (entity_category)".to_string())
             } else if st.is_hidden_or_disabled(entity_id) {
                 Some("скрыта в HA".to_string())
             } else {
@@ -739,6 +836,9 @@ impl HomeAssistant {
             if is_hidden { hidden += 1; } else { kept += 1; }
 
             let area_name = client.area_of(&st, entity_id).map(|a| a.name.as_str()).unwrap_or("");
+            if !is_hidden && e.in_context() {
+                ctx_by_area.entry(area_name.to_string()).or_default().push((entity_id.as_str(), e));
+            }
             let mode_ok = match mode {
                 "kept" => !is_hidden,
                 "hidden" => is_hidden,
@@ -763,13 +863,58 @@ impl HomeAssistant {
                 }
             }
         }
+
+        let context_candidates: usize = ctx_by_area.values().map(Vec::len).sum();
+        let ungrouped = ctx_by_area.remove("");
+        let mut ordered: Vec<(String, Vec<(&str, &Entity)>)> = ctx_by_area.into_iter().collect();
+        if let Some(u) = ungrouped {
+            ordered.push((String::new(), u));
+        }
+        let mut ctx_bytes = BASE_HEADER_LEN;
+        let mut ctx_chars = BASE_HEADER_LEN / 2 + 200; // Russian header estimate
+        let mut ctx_entities = 0usize;
+        'ctx: for (area, list) in &ordered {
+            if !area.is_empty() {
+                let h = format!("[{area}]\n");
+                if ctx_bytes + h.len() <= MAX_BYTES {
+                    ctx_bytes += h.len();
+                    ctx_chars += h.chars().count();
+                }
+            }
+            for (entity_id, e) in list {
+                let line = format!(
+                    "{} «{}»: {}\n",
+                    entity_id,
+                    e.name(),
+                    e.state_description()
+                );
+                if ctx_entities >= MAX_ENTITIES || ctx_bytes + line.len() > MAX_BYTES {
+                    break 'ctx;
+                }
+                ctx_bytes += line.len();
+                ctx_chars += line.chars().count();
+                ctx_entities += 1;
+            }
+        }
+        let ctx_tokens = ((ctx_chars as f64) / 3.5).ceil() as usize;
+
         json!({
             "connected": st.connected,
             "total": total,
             "kept": kept,
             "hidden": hidden,
-            "includes": file_inc.len(),
-            "excludes": file_exc.len(),
+            "diag_hidden": diag_hidden,
+            "includes": cfg.includes.len(),
+            "excludes": cfg.excludes.len(),
+            "hide_diag": cfg.hide_diag,
+            "context_entities": ctx_entities,
+            "context_candidates": context_candidates,
+            "context_chars": ctx_chars,
+            "context_bytes": ctx_bytes,
+            "context_tokens": ctx_tokens,
+            "context_truncated": context_candidates > ctx_entities,
+            "max_entities": MAX_ENTITIES,
+            "max_bytes": MAX_BYTES,
             "items": items
         })
     }
@@ -1292,32 +1437,31 @@ impl Client {
         pi == p.len()
     }
 
-    /// Read optional wildcard patterns from `data/filter.txt` (one pattern per line, `#` comments).
-    /// Supports `[include]` and `[exclude]` sections; cached for 2s unless `FILTER_DIRTY` is set.
-    pub(crate) fn load_filter_file() -> (Vec<String>, Vec<String>) {
-        static CACHE: std::sync::OnceLock<Mutex<(Instant, Vec<String>, Vec<String>)>> = std::sync::OnceLock::new();
+    /// Read optional wildcard patterns and options from `data/filter.txt`.
+    /// Supports `[options]`, `[include]`, and `[exclude]` sections; cached for 2s unless `FILTER_DIRTY` is set.
+    pub(crate) fn load_filter_config() -> FilterConfig {
+        static CACHE: std::sync::OnceLock<Mutex<(Instant, FilterConfig)>> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| {
-            Mutex::new((Instant::now() - Duration::from_secs(10), Vec::new(), Vec::new()))
+            Mutex::new((Instant::now() - Duration::from_secs(10), FilterConfig::default()))
         });
         let mut guard = cache.lock().unwrap();
         let dirty = FILTER_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
         if !dirty && guard.0.elapsed() < Duration::from_secs(2) {
-            return (guard.1.clone(), guard.2.clone());
+            return guard.1.clone();
         }
         let candidates = [
             std::path::PathBuf::from("data/filter.txt"),
             std::path::PathBuf::from("/data/opt/jarvisd/plugins/homeassistant/data/filter.txt"),
         ];
-        let mut includes = Vec::new();
-        let mut excludes = Vec::new();
+        let mut cfg = FilterConfig::default();
         for path in &candidates {
             if let Ok(content) = std::fs::read_to_string(path) {
-                (includes, excludes) = parse_filter_text(&content);
+                cfg = parse_filter_config(&content);
                 break;
             }
         }
-        *guard = (Instant::now(), includes.clone(), excludes.clone());
-        (includes, excludes)
+        *guard = (Instant::now(), cfg.clone());
+        cfg
     }
 
     pub(crate) fn resolve_area_id(&self, query: &str) -> Option<String> {
@@ -1326,17 +1470,21 @@ impl Client {
 
     pub(crate) fn is_entity_excluded(&self, entity_id: &str) -> bool {
         let domain = entity_id.split('.').next().unwrap_or("");
-        let (file_includes, file_excludes) = Self::load_filter_file();
-        if !file_includes.is_empty() && !file_includes.iter().any(|pat| Self::glob_match(pat, entity_id)) {
+        let fcfg = Self::load_filter_config();
+        if !fcfg.includes.is_empty() && !fcfg.includes.iter().any(|pat| Self::glob_match(pat, entity_id)) {
             return true;
         }
         if self.cfg.exclude_domains.iter().any(|d| d == domain || Self::glob_match(d, domain))
             || self.cfg.exclude_entities.iter().any(|pat| pat == entity_id || Self::glob_match(pat, entity_id))
-            || file_excludes.iter().any(|pat| Self::glob_match(pat, entity_id))
+            || fcfg.excludes.iter().any(|pat| Self::glob_match(pat, entity_id))
         {
             return true;
         }
-        self.ws.state.read().unwrap().is_hidden_or_disabled(entity_id)
+        let st = self.ws.state.read().unwrap();
+        if fcfg.hide_diag && st.entity_meta.get(entity_id).is_some_and(|m| m.entity_category.is_some()) {
+            return true;
+        }
+        st.is_hidden_or_disabled(entity_id)
     }
 
     pub(crate) fn is_excluded(&self, e: &Entity) -> bool {
@@ -1723,5 +1871,14 @@ mod custom_filter_tests {
         let (inc, exc) = parse_filter_text(raw);
         assert_eq!(inc, vec!["light.*", "sensor.*temp*"]);
         assert_eq!(exc, vec!["*_ema_*"]);
+    }
+
+    #[test]
+    fn options_hide_diagnostic_defaults_true_and_parses_false() {
+        let cfg_default = super::parse_filter_config("[include]\nsensor.*\n");
+        assert!(cfg_default.hide_diag);
+        let cfg_off = super::parse_filter_config("[options]\nhide_diagnostic=false\n[include]\nsensor.*\n");
+        assert!(!cfg_off.hide_diag);
+        assert_eq!(cfg_off.includes, vec!["sensor.*"]);
     }
 }

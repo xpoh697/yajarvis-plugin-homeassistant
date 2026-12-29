@@ -1,6 +1,8 @@
 //! Minimal embedded HTTP UI on :8088 for editing include-first + exclude-on-top wildcard
 //! filters (`data/filter.txt`) and live-previewing kept vs hidden entities without modifying `jarvisd`.
-use jarvis_homeassistant::{HomeAssistant, read_filter_sections, write_filter_sections};
+use jarvis_homeassistant::{
+    FilterConfig, HomeAssistant, parse_pattern_lines, read_filter_config, write_filter_config,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::{
@@ -29,6 +31,12 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .pill b { color:#ff9f5a; }
   .pill.ok b { color:#5bd18a; }
   .pill.hid b { color:#f27474; }
+  .pill.ctx { border-color:#5b4a2e; background:#252019; }
+  .pill.ctx b { color:#ffd166; }
+  .pill.ctx.warn { border-color:#8a3b3b; background:#2e1a1a; }
+  .pill.ctx.warn b { color:#ff7b7b; }
+  .check { display:inline-flex; gap:8px; align-items:center; margin-top:12px; cursor:pointer; font-size:13.5px; user-select:none; }
+  .check input { width:16px; height:16px; accent-color:#e07a34; cursor:pointer; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
   @media (max-width:760px) { .grid { grid-template-columns:1fr; } }
   textarea { width:100%; box-sizing:border-box; min-height:210px; background:#12100e; color:#f5eee6;
@@ -63,20 +71,26 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <div class="pill hid">Скрыто: <b id="s-hidden">—</b></div>
       <div class="pill">Include: <b id="s-inc">—</b></div>
       <div class="pill">Exclude: <b id="s-exc">—</b></div>
+      <div class="pill ctx" id="p-ctx">Контекст: <b id="s-ctx">—</b></div>
     </div>
 
     <div class="grid">
       <div>
         <h2>1. Что включать (Include)</h2>
-        <textarea id="includes" spellcheck="false" placeholder="light.*&#10;switch.*&#10;climate.*&#10;cover.*&#10;vacuum.*&#10;sensor.*temperature*&#10;sensor.*humidity*"></textarea>
+        <textarea id="includes" spellcheck="false" oninput="debouncedPreview()" placeholder="light.*&#10;switch.*&#10;climate.*&#10;cover.*&#10;vacuum.*&#10;sensor.*temperature*&#10;sensor.*humidity*"></textarea>
         <p class="hint">Если пусто — включаются вообще все сущности. Если указан хотя бы один шаблон — остаются ТОЛЬКО совпадения.</p>
       </div>
       <div>
         <h2>2. Что убрать поверх (Exclude)</h2>
-        <textarea id="excludes" spellcheck="false" placeholder="sensor.*_last_seen&#10;sensor.*_date&#10;sensor.*_slope&#10;sensor.*_press_action*"></textarea>
+        <textarea id="excludes" spellcheck="false" oninput="debouncedPreview()" placeholder="sensor.*_last_seen&#10;sensor.*_date&#10;sensor.*_slope&#10;sensor.*_press_action*"></textarea>
         <p class="hint">Выкидывает лишнее из того, что прошло список Include.</p>
       </div>
     </div>
+
+    <label class="check">
+      <input type="checkbox" id="hide_diag" onchange="preview()">
+      Скрывать <b>diagnostic / config</b> сущности (<code>entity_category</code>) — убирает <code>last_seen</code>, <code>ssid</code>, <code>linkquality</code>, <code>backup_size</code> и т.п.
+    </label>
 
     <div class="row">
       <button onclick="save()">Сохранить и применить</button>
@@ -110,17 +124,31 @@ async function loadFilter(){
   const d = await r.json();
   document.getElementById('includes').value = d.includes || '';
   document.getElementById('excludes').value = d.excludes || '';
+  document.getElementById('hide_diag').checked = d.hide_diag !== false;
 }
+function fmtBytes(n){ return n >= 1024 ? (n/1024).toFixed(1) + ' КБ' : n + ' Б'; }
 async function preview(){
-  const q = encodeURIComponent(document.getElementById('q').value || '');
-  const m = encodeURIComponent(document.getElementById('mode').value || 'kept');
-  const r = await fetch(`/api/preview?q=${q}&mode=${m}`);
+  const payload = {
+    q: document.getElementById('q').value || '',
+    mode: document.getElementById('mode').value || 'kept',
+    includes: document.getElementById('includes').value,
+    excludes: document.getElementById('excludes').value,
+    hide_diag: document.getElementById('hide_diag').checked
+  };
+  const r = await fetch('/api/preview', { method:'POST', headers:{'Content-Type':'application/json; charset=utf-8'}, body: JSON.stringify(payload) });
   const d = await r.json();
   document.getElementById('s-total').textContent = d.total;
   document.getElementById('s-kept').textContent = d.kept;
   document.getElementById('s-hidden').textContent = d.hidden;
   document.getElementById('s-inc').textContent = d.includes ?? 0;
   document.getElementById('s-exc').textContent = d.excludes ?? 0;
+  const ctxEl = document.getElementById('s-ctx');
+  const ctxPill = document.getElementById('p-ctx');
+  if (d.context_entities !== undefined) {
+    const trunc = d.context_truncated ? ` ⚠ обрезано из ${d.context_candidates}` : '';
+    ctxEl.textContent = `${fmtBytes(d.context_bytes)} · ${d.context_chars} симв. · ~${d.context_tokens} ток. · ${d.context_entities}/${d.max_entities}${trunc}`;
+    ctxPill.classList.toggle('warn', !!d.context_truncated);
+  }
   const tb = document.getElementById('rows');
   if(!d.connected && d.total === 0){
     tb.innerHTML = '<tr><td colspan="6" style="color:#a89f96">Кэш HA пока пуст — подожди пару секунд после старта плагина.</td></tr>';
@@ -141,7 +169,8 @@ async function save(){
   msg.className='msg'; msg.textContent='Сохраняю...';
   const payload = {
     includes: document.getElementById('includes').value,
-    excludes: document.getElementById('excludes').value
+    excludes: document.getElementById('excludes').value,
+    hide_diag: document.getElementById('hide_diag').checked
   };
   const r = await fetch('/api/filter', { method:'POST', headers:{'Content-Type':'application/json; charset=utf-8'}, body: JSON.stringify(payload) });
   const d = await r.json();
@@ -263,8 +292,8 @@ async fn handle(mut stream: TcpStream, ha: Arc<HomeAssistant>) -> std::io::Resul
     match (method, path) {
         ("GET", "/") => write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await,
         ("GET", "/api/filter") => {
-            let (includes, excludes) = read_filter_sections();
-            let out = serde_json::to_vec(&json!({"ok": true, "includes": includes, "excludes": excludes})).unwrap_or_default();
+            let (includes, excludes, hide_diag) = read_filter_config();
+            let out = serde_json::to_vec(&json!({"ok": true, "includes": includes, "excludes": excludes, "hide_diag": hide_diag})).unwrap_or_default();
             write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &out).await
         }
         ("POST", "/api/filter") => {
@@ -273,7 +302,8 @@ async fn handle(mut stream: TcpStream, ha: Arc<HomeAssistant>) -> std::io::Resul
                 Ok(v) => {
                     let inc = v["includes"].as_str().unwrap_or("");
                     let exc = v["excludes"].as_str().unwrap_or("");
-                    write_filter_sections(inc, exc)
+                    let hide_diag = v["hide_diag"].as_bool().unwrap_or(true);
+                    write_filter_config(inc, exc, hide_diag)
                 }
                 Err(e) => Err(format!("Неверный JSON: {e}")),
             };
@@ -292,6 +322,18 @@ async fn handle(mut stream: TcpStream, ha: Arc<HomeAssistant>) -> std::io::Resul
             let q = parse_query_param(query, "q");
             let mode = parse_query_param(query, "mode");
             let out = serde_json::to_vec(&ha.filter_preview(&q, &mode)).unwrap_or_default();
+            write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &out).await
+        }
+        ("POST", "/api/preview") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let q = v["q"].as_str().unwrap_or("");
+            let mode = v["mode"].as_str().unwrap_or("kept");
+            let draft = FilterConfig {
+                includes: parse_pattern_lines(v["includes"].as_str().unwrap_or("")),
+                excludes: parse_pattern_lines(v["excludes"].as_str().unwrap_or("")),
+                hide_diag: v["hide_diag"].as_bool().unwrap_or(true),
+            };
+            let out = serde_json::to_vec(&ha.filter_preview_with(q, mode, Some(draft))).unwrap_or_default();
             write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &out).await
         }
         _ => write_resp(&mut stream, "404 Not Found", "text/plain; charset=utf-8", b"not found").await,
