@@ -1,4 +1,6 @@
 //! Официальный плагин YaJarvis «Home Assistant»: процесс, который говорит с ядром по JSON-RPC через stdio.
+mod filter_ui;
+
 use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer, Result};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -10,7 +12,7 @@ type Callback = Arc<
         + Sync,
 >;
 
-struct Plugin(jarvis_homeassistant::HomeAssistant);
+struct Plugin(Arc<jarvis_homeassistant::HomeAssistant>);
 
 impl Plugin {
     fn start(id: &str, peer: Peer, params: &Value) -> std::result::Result<Self, String> {
@@ -25,7 +27,9 @@ impl Plugin {
             })
         });
         let _ = (&services, params);
-        Ok(Self(jarvis_homeassistant::HomeAssistant::with_rules_dir(std::env::current_dir().map_err(|e| e.to_string())?)?))
+        let ha = Arc::new(jarvis_homeassistant::HomeAssistant::with_rules_dir(std::env::current_dir().map_err(|e| e.to_string())?)?);
+        filter_ui::spawn(ha.clone());
+        Ok(Self(ha))
     }
 
     async fn request(&self, peer: Peer, method: &str, params: Value) -> Result {

@@ -597,7 +597,183 @@ pub fn validate_url(raw: &str) -> Result<String, String> {
     Ok(u.to_string().trim_end_matches('/').into())
 }
 
+static FILTER_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn filter_file_path() -> std::path::PathBuf {
+    let primary = std::path::PathBuf::from("/data/opt/jarvisd/plugins/homeassistant/data/filter.txt");
+    if primary.parent().is_some_and(|p| p.exists()) {
+        primary
+    } else {
+        std::path::PathBuf::from("data/filter.txt")
+    }
+}
+
+pub fn read_filter_text() -> String {
+    for path in [
+        std::path::PathBuf::from("data/filter.txt"),
+        std::path::PathBuf::from("/data/opt/jarvisd/plugins/homeassistant/data/filter.txt"),
+    ] {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return content;
+        }
+    }
+    String::new()
+}
+
+pub fn write_filter_text(text: &str) -> Result<(), String> {
+    let path = filter_file_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    FILTER_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Parse `filter.txt` with optional `[include]` and `[exclude]` sections.
+/// Lines before any section header default to `[exclude]` (backward-compatible).
+/// Legacy `!pattern` lines are treated as `[include]`.
+pub fn parse_filter_text(content: &str) -> (Vec<String>, Vec<String>) {
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    let mut in_include = false;
+    for line in content.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l.eq_ignore_ascii_case("[include]") {
+            in_include = true;
+            continue;
+        }
+        if l.eq_ignore_ascii_case("[exclude]") {
+            in_include = false;
+            continue;
+        }
+        if let Some(inc) = l.strip_prefix('!') {
+            let inc = inc.trim();
+            if !inc.is_empty() {
+                includes.push(inc.to_string());
+            }
+        } else if in_include {
+            includes.push(l.to_string());
+        } else {
+            excludes.push(l.to_string());
+        }
+    }
+    (includes, excludes)
+}
+
+pub fn format_filter_text(includes: &str, excludes: &str) -> String {
+    let mut out = String::new();
+    out.push_str("# YaJarvis Home Assistant entity filter\n");
+    out.push_str("# 1) [include]: если не пусто — остаются ТОЛЬКО совпавшие сущности\n");
+    out.push_str("# 2) [exclude]: поверх результата убираются совпавшие сущности\n\n");
+    out.push_str("[include]\n");
+    for line in includes.lines() {
+        let l = line.trim();
+        if !l.is_empty() && !l.starts_with('#') {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n[exclude]\n");
+    for line in excludes.lines() {
+        let l = line.trim();
+        if !l.is_empty() && !l.starts_with('#') {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn read_filter_sections() -> (String, String) {
+    let (inc, exc) = parse_filter_text(&read_filter_text());
+    (inc.join("\n"), exc.join("\n"))
+}
+
+pub fn write_filter_sections(includes: &str, excludes: &str) -> Result<(), String> {
+    write_filter_text(&format_filter_text(includes, excludes))
+}
+
 impl HomeAssistant {
+    pub fn filter_preview(&self, query: &str, mode: &str) -> Value {
+        let client = self.current.lock().unwrap().clone();
+        let Some(client) = client else {
+            return json!({
+                "connected": false,
+                "total": 0,
+                "kept": 0,
+                "hidden": 0,
+                "items": []
+            });
+        };
+        let q = query.trim().to_lowercase();
+        let (file_inc, file_exc) = Client::load_filter_file();
+        let st = client.ws.state.read().unwrap();
+        let mut total = 0usize;
+        let mut kept = 0usize;
+        let mut hidden = 0usize;
+        let mut items = Vec::new();
+        for (entity_id, e) in &st.entities {
+            total += 1;
+            let domain = entity_id.split('.').next().unwrap_or("");
+            let matched_inc = file_inc.iter().find(|p| Client::glob_match(p, entity_id));
+            let reason = if !file_inc.is_empty() && matched_inc.is_none() {
+                Some("не в include".to_string())
+            } else if let Some(p) = file_exc.iter().find(|p| Client::glob_match(p, entity_id)) {
+                Some(format!("exclude: {p}"))
+            } else if let Some(p) = client.cfg.exclude_entities.iter().find(|p| p == &entity_id || Client::glob_match(p, entity_id)) {
+                Some(format!("exclude_entities: {p}"))
+            } else if let Some(p) = client.cfg.exclude_domains.iter().find(|p| p == &domain || Client::glob_match(p, domain)) {
+                Some(format!("exclude_domains: {p}"))
+            } else if st.is_hidden_or_disabled(entity_id) {
+                Some("скрыта в HA".to_string())
+            } else {
+                None
+            };
+            let is_hidden = reason.is_some();
+            if is_hidden { hidden += 1; } else { kept += 1; }
+
+            let area_name = client.area_of(&st, entity_id).map(|a| a.name.as_str()).unwrap_or("");
+            let mode_ok = match mode {
+                "kept" => !is_hidden,
+                "hidden" => is_hidden,
+                _ => true,
+            };
+            if mode_ok && items.len() < 100 {
+                let name = e.name();
+                let matches_q = q.is_empty()
+                    || entity_id.to_lowercase().contains(&q)
+                    || name.to_lowercase().contains(&q)
+                    || area_name.to_lowercase().contains(&q);
+                if matches_q {
+                    items.push(json!({
+                        "entity_id": entity_id,
+                        "name": name,
+                        "area": area_name,
+                        "state": e.state,
+                        "hidden": is_hidden,
+                        "matched_include": matched_inc.map(String::as_str).unwrap_or(""),
+                        "reason": reason.unwrap_or_default()
+                    }));
+                }
+            }
+        }
+        json!({
+            "connected": st.connected,
+            "total": total,
+            "kept": kept,
+            "hidden": hidden,
+            "includes": file_inc.len(),
+            "excludes": file_exc.len(),
+            "items": items
+        })
+    }
+
     pub fn new() -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -1087,14 +1263,76 @@ impl Client {
         self.area_of(&st, entity_id).map(|a| a.aliases.clone()).unwrap_or_default()
     }
 
+    /// Case-insensitive glob match supporting `*` (any sequence) and `?` (any single char).
+    pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+        let p: Vec<char> = pattern.to_lowercase().chars().collect();
+        let t: Vec<char> = text.to_lowercase().chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star: Option<usize> = None;
+        let mut match_ti = 0usize;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                pi += 1;
+                match_ti = ti;
+            } else if let Some(sp) = star {
+                pi = sp + 1;
+                match_ti += 1;
+                ti = match_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    /// Read optional wildcard patterns from `data/filter.txt` (one pattern per line, `#` comments).
+    /// Supports `[include]` and `[exclude]` sections; cached for 2s unless `FILTER_DIRTY` is set.
+    pub(crate) fn load_filter_file() -> (Vec<String>, Vec<String>) {
+        static CACHE: std::sync::OnceLock<Mutex<(Instant, Vec<String>, Vec<String>)>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new((Instant::now() - Duration::from_secs(10), Vec::new(), Vec::new()))
+        });
+        let mut guard = cache.lock().unwrap();
+        let dirty = FILTER_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if !dirty && guard.0.elapsed() < Duration::from_secs(2) {
+            return (guard.1.clone(), guard.2.clone());
+        }
+        let candidates = [
+            std::path::PathBuf::from("data/filter.txt"),
+            std::path::PathBuf::from("/data/opt/jarvisd/plugins/homeassistant/data/filter.txt"),
+        ];
+        let mut includes = Vec::new();
+        let mut excludes = Vec::new();
+        for path in &candidates {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                (includes, excludes) = parse_filter_text(&content);
+                break;
+            }
+        }
+        *guard = (Instant::now(), includes.clone(), excludes.clone());
+        (includes, excludes)
+    }
+
     pub(crate) fn resolve_area_id(&self, query: &str) -> Option<String> {
         self.ws.state.read().unwrap().resolve_area_id(query)
     }
 
     pub(crate) fn is_entity_excluded(&self, entity_id: &str) -> bool {
         let domain = entity_id.split('.').next().unwrap_or("");
-        if self.cfg.exclude_domains.iter().any(|d| d == domain)
-            || self.cfg.exclude_entities.iter().any(|id| id == entity_id)
+        let (file_includes, file_excludes) = Self::load_filter_file();
+        if !file_includes.is_empty() && !file_includes.iter().any(|pat| Self::glob_match(pat, entity_id)) {
+            return true;
+        }
+        if self.cfg.exclude_domains.iter().any(|d| d == domain || Self::glob_match(d, domain))
+            || self.cfg.exclude_entities.iter().any(|pat| pat == entity_id || Self::glob_match(pat, entity_id))
+            || file_excludes.iter().any(|pat| Self::glob_match(pat, entity_id))
         {
             return true;
         }
@@ -1124,9 +1362,7 @@ impl Client {
         for e in entities {
             if e.domain() != "button"
                 || e.state == "unavailable"
-                || self.cfg.exclude_domains.iter().any(|d| d == "button")
-                || self.cfg.exclude_entities.contains(&e.entity_id)
-                || st.is_hidden_or_disabled(&e.entity_id)
+                || self.is_entity_excluded(&e.entity_id)
                 || st.entity_meta.get(&e.entity_id).is_some_and(|m| m.entity_category.is_some())
             {
                 continue;
@@ -1464,5 +1700,28 @@ pub(crate) fn state_text(s: &str) -> &str {
         "unavailable" => "недоступно",
         "unknown" => "состояние пока неизвестно",
         _ => s,
+    }
+}
+
+#[cfg(test)]
+mod custom_filter_tests {
+    use super::{Client, parse_filter_text};
+
+    #[test]
+    fn glob_match_wildcards() {
+        assert!(Client::glob_match("sensor.*_last_seen", "sensor.0xa4c138_last_seen"));
+        assert!(Client::glob_match("*_press_action*", "sensor.1st_2_main_switch_left_press_action_switch_left"));
+        assert!(Client::glob_match("sensor.*_ssid", "sensor.1st_aircon_SSID"));
+        assert!(Client::glob_match("sensor.temp_?", "sensor.temp_1"));
+        assert!(!Client::glob_match("sensor.temp_?", "sensor.temp_12"));
+        assert!(!Client::glob_match("sensor.*_last_seen", "sensor.1st_hall_thermo_ema_temperature"));
+    }
+
+    #[test]
+    fn include_then_exclude_sections() {
+        let raw = "[include]\nlight.*\nsensor.*temp*\n[exclude]\n*_ema_*\n";
+        let (inc, exc) = parse_filter_text(raw);
+        assert_eq!(inc, vec!["light.*", "sensor.*temp*"]);
+        assert_eq!(exc, vec!["*_ema_*"]);
     }
 }
